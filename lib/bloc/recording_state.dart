@@ -24,6 +24,7 @@ class RecordingInProgress extends RecordingState {
   final int unsentChunkCount; // For showing queue size (Test 3 visibility)
   final int uploadingSeq;
   final int lastUploadedSeq;
+  final int duration;
 
   const RecordingInProgress({
     required this.sessionId,
@@ -32,6 +33,7 @@ class RecordingInProgress extends RecordingState {
     this.unsentChunkCount = 0,
     this.uploadingSeq = 0,
     this.lastUploadedSeq = 0,
+    this.duration = 0,
   });
 
   @override
@@ -42,6 +44,7 @@ class RecordingInProgress extends RecordingState {
     unsentChunkCount,
     uploadingSeq,
     lastUploadedSeq,
+    duration,
   ];
 }
 
@@ -52,6 +55,7 @@ class RecordingPaused extends RecordingState {
   final int unsentChunkCount;
   final int uploadingSeq;
   final int lastUploadedSeq;
+  final int duration;
 
   const RecordingPaused({
     required this.sessionId,
@@ -59,6 +63,7 @@ class RecordingPaused extends RecordingState {
     this.unsentChunkCount = 0,
     this.uploadingSeq = 0,
     this.lastUploadedSeq = 0,
+    this.duration = 0,
   });
 
   @override
@@ -68,6 +73,7 @@ class RecordingPaused extends RecordingState {
     unsentChunkCount,
     uploadingSeq,
     lastUploadedSeq,
+    duration,
   ];
 }
 

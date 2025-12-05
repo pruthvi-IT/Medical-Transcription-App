@@ -25,8 +25,8 @@ class AudioChunkAdapter extends TypeAdapter<AudioChunk> {
       isUploading: fields[5] as bool,
       gcsPath: fields[6] as String,
       publicUrl: fields[7] as String,
-      isLast: (fields[8] as bool?) ?? false,
-      totalChunksClient: (fields[9] as int?) ?? 0,
+      isLast: fields[8] as bool,
+      totalChunksClient: fields[9] as int,
     );
   }
 

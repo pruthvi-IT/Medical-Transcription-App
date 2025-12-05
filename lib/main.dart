@@ -23,14 +23,6 @@ import 'patients/new_patient_screen.dart';
 import 'patients/patient_details_screen.dart';
 import 'patients/session_detail_screen.dart';
 import 'package:record/record.dart';
-// ... other imports
-
-// NOTE: You must also ensure you import all necessary services, models, and blocs.
-// For simplicity, we skip those imports here, focusing on the foreground task setup.
-
-// Ensure AudioChunkAdapter is accessible or generated via build_runner.
-// If your AudioChunk model is in lib/data/models/audio_chunk.dart,
-// its generated adapter (audio_chunk.g.dart) must be available.
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -49,17 +41,27 @@ void main() async {
   if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
     FlutterForegroundTask.init(
       androidNotificationOptions: AndroidNotificationOptions(
-        channelId: 'medinote_channel',
-        channelName: 'Medical Recording',
-        channelDescription: 'Ongoing audio transcription service.',
+        channelId: 'medinote_foreground_v2',
+        channelName: 'MediNote Recording Service',
+        channelDescription: 'Shows when recording is in progress.',
+        channelImportance: NotificationChannelImportance.MAX,
+        priority: NotificationPriority.MAX,
+        visibility: NotificationVisibility.VISIBILITY_PUBLIC,
         onlyAlertOnce: true,
+        enableVibration: true,
+        playSound: true,
+        showWhen: true,
       ),
       iosNotificationOptions: const IOSNotificationOptions(
         showNotification: true,
         playSound: false,
       ),
       foregroundTaskOptions: ForegroundTaskOptions(
-        eventAction: ForegroundTaskEventAction.once(),
+        eventAction: ForegroundTaskEventAction.repeat(
+          5000,
+        ), // Update every 5 seconds
+        autoRunOnBoot: false,
+        autoRunOnMyPackageReplaced: false,
         allowWakeLock: true,
         allowWifiLock: true,
       ),
@@ -107,69 +109,72 @@ class MyApp extends StatelessWidget {
   const MyApp({super.key, required this.settings});
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: settings,
-      builder: (context, _) {
-        return MaterialApp(
-          themeMode: settings.themeMode,
-          theme: ThemeData(
-            colorSchemeSeed: Colors.blue,
-            brightness: Brightness.light,
-            useMaterial3: true,
-          ),
-          darkTheme: ThemeData(
-            colorSchemeSeed: Colors.blue,
-            brightness: Brightness.dark,
-            useMaterial3: true,
-          ),
-          locale: settings.locale,
-          supportedLocales: const [Locale('en'), Locale('hi')],
-          localizationsDelegates: const [
-            GlobalMaterialLocalizations.delegate,
-            GlobalWidgetsLocalizations.delegate,
-            GlobalCupertinoLocalizations.delegate,
-            AppLocalizationsDelegate(),
-          ],
-          routes: {
-            '/settings': (_) => SettingsPage(controller: settings),
-            '/patients': (_) =>
-                const PatientsScreen(userId: 'android_user_123'),
-            '/new-patient': (_) =>
-                const NewPatientScreen(userId: 'android_user_123'),
-            '/patient-details': (context) {
-              final args = ModalRoute.of(context)?.settings.arguments;
-              if (args is Map<String, dynamic>) {
-                return PatientDetailsScreen(patient: args);
-              }
-              return const PatientsScreen(userId: 'user_123');
+    return WithForegroundTask(
+      child: AnimatedBuilder(
+        animation: settings,
+        builder: (context, _) {
+          return MaterialApp(
+            themeMode: settings.themeMode,
+            theme: ThemeData(
+              colorSchemeSeed: Colors.blue,
+              brightness: Brightness.light,
+              useMaterial3: true,
+            ),
+            darkTheme: ThemeData(
+              colorSchemeSeed: Colors.blue,
+              brightness: Brightness.dark,
+              useMaterial3: true,
+            ),
+            locale: settings.locale,
+            supportedLocales: const [Locale('en'), Locale('hi')],
+            localizationsDelegates: const [
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+              AppLocalizationsDelegate(),
+            ],
+            routes: {
+              '/settings': (_) => SettingsPage(controller: settings),
+              '/patients': (_) =>
+                  const PatientsScreen(userId: 'android_user_123'),
+              '/new-patient': (_) =>
+                  const NewPatientScreen(userId: 'android_user_123'),
+              '/patient-details': (context) {
+                final args = ModalRoute.of(context)?.settings.arguments;
+                if (args is Map<String, dynamic>) {
+                  return PatientDetailsScreen(patient: args);
+                }
+                return const PatientsScreen(userId: 'user_123');
+              },
+              '/record': (context) {
+                final args = ModalRoute.of(context)?.settings.arguments;
+                final patientName =
+                    (args is Map && args['patientName'] is String)
+                    ? args['patientName'] as String
+                    : 'Patient';
+                final patientId = (args is Map && args['patientId'] is String)
+                    ? args['patientId'] as String
+                    : '';
+                final templateId = (args is Map && args['templateId'] is String)
+                    ? args['templateId'] as String
+                    : 'new_patient_visit';
+                return RecordingScreen(
+                  patientName: patientName,
+                  patientId: patientId,
+                  templateId: templateId,
+                );
+              },
+              '/session-details': (context) {
+                final args = ModalRoute.of(context)?.settings.arguments;
+                return SessionDetailScreen(
+                  session: args is Map<String, dynamic> ? args : const {},
+                );
+              },
             },
-            '/record': (context) {
-              final args = ModalRoute.of(context)?.settings.arguments;
-              final patientName = (args is Map && args['patientName'] is String)
-                  ? args['patientName'] as String
-                  : 'Patient';
-              final patientId = (args is Map && args['patientId'] is String)
-                  ? args['patientId'] as String
-                  : '';
-              final templateId = (args is Map && args['templateId'] is String)
-                  ? args['templateId'] as String
-                  : 'new_patient_visit';
-              return RecordingScreen(
-                patientName: patientName,
-                patientId: patientId,
-                templateId: templateId,
-              );
-            },
-            '/session-details': (context) {
-              final args = ModalRoute.of(context)?.settings.arguments;
-              return SessionDetailScreen(
-                session: args is Map<String, dynamic> ? args : const {},
-              );
-            },
-          },
-          home: const PatientsScreen(userId: 'android_user_123'),
-        );
-      },
+            home: const PatientsScreen(userId: 'android_user_123'),
+          );
+        },
+      ),
     );
   }
 }

@@ -6,9 +6,8 @@
        <service
         android:name="com.raja.flutter_foreground_task.service.FlutterForegroundTaskService"
         android:foregroundServiceType="microphone"
-        android:exported="false"
-
-         />
+        android:exported="false">
+        </service>
         <service
         android:name="com.raja.flutter_foreground_task.service.microphone.MicrophoneService"
         android:foregroundServiceType="microphone"
@@ -47,6 +46,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
 <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
 <uses-permission android:name="android.permission.INTERNET"/>
     <!-- Required to query activities that can process text, see:

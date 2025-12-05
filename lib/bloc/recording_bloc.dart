@@ -1,22 +1,51 @@
 // lib/bloc/recording_bloc.dart
+// Updated with background recording support using foreground service notification
 
 import 'dart:async';
 import 'package:bloc/bloc.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
-import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart' show kIsWeb, debugPrint;
 import '../services/uploader_service.dart';
 import '../services/backend_api_service.dart';
+import '../services/direct_recording_service.dart';
 import 'recording_event.dart';
 import 'recording_state.dart';
-import '../task_handler.dart';
+import '../data/model/audio_chunk.dart';
+
+// Minimal task handler for foreground service (just keeps the process alive)
+@pragma('vm:entry-point')
+void startCallback() {
+  debugPrint('ForegroundTask: startCallback invoked');
+  FlutterForegroundTask.setTaskHandler(MinimalTaskHandler());
+}
+
+class MinimalTaskHandler extends TaskHandler {
+  @override
+  Future<void> onStart(DateTime timestamp, TaskStarter starter) async {
+    debugPrint('ForegroundTask: onStart - keeping app alive');
+  }
+
+  @override
+  Future<void> onRepeatEvent(DateTime timestamp) async {
+    // No-op - we just need the service to keep the app alive
+  }
+
+  @override
+  Future<void> onDestroy(DateTime timestamp, bool willRestart) async {
+    debugPrint('ForegroundTask: onDestroy');
+  }
+}
 
 class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
   final UploaderService uploaderService;
   final BackendApiService apiService;
-  Timer? _pollTimer;
+
+  // Use DirectRecordingService for actual recording
+  final DirectRecordingService _recordingService = DirectRecordingService();
+  String? _currentSessionId;
+  String? _currentPatientName;
 
   static const String _currentUserId = 'android_user_123';
 
@@ -24,9 +53,7 @@ class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
     : super(RecordingInitial()) {
     _setupAudioInterruptionListener();
     _setupNetworkListener();
-    _checkAndRecoverSession();
-    _initForegroundTaskListener();
-    _startForegroundPolling();
+    _setupRecordingCallbacks();
 
     on<StartRecording>(_onStartRecording);
     on<StopRecording>(_onStopRecording);
@@ -40,6 +67,71 @@ class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
 
     on<ServiceStateUpdate>(_onServiceStateUpdate);
     on<RecoverSession>(_onRecoverSession);
+    on<RecordingFailed>((event, emit) {
+      debugPrint('Bloc: RecordingFailed: ${event.errorMessage}');
+      emit(RecordingError(event.errorMessage));
+    });
+  }
+
+  void _setupRecordingCallbacks() {
+    // Set up state update callback
+    _recordingService.onStateUpdate =
+        ({
+          required int elapsedSeconds,
+          required double micLevel,
+          required int chunkCount,
+          required bool isRecording,
+          required bool isPaused,
+        }) {
+          add(
+            ServiceStateUpdate(
+              duration: elapsedSeconds,
+              micLevel: micLevel,
+              chunkCount: chunkCount,
+            ),
+          );
+
+          // Update foreground notification with current time
+          if (!kIsWeb && isRecording && !isPaused) {
+            final mins = (elapsedSeconds ~/ 60).toString().padLeft(2, '0');
+            final secs = (elapsedSeconds % 60).toString().padLeft(2, '0');
+            FlutterForegroundTask.updateService(
+              notificationTitle: 'Recording in progress',
+              notificationText:
+                  '${_currentPatientName ?? 'Patient'} · $mins:$secs',
+            );
+          }
+        };
+
+    // Set up chunk completed callback - queue to Hive for persistence
+    _recordingService.onChunkCompleted = (filePath, chunkNumber, isLast) {
+      _queueAndUploadChunk(filePath, chunkNumber, isLast);
+    };
+  }
+
+  Future<void> _queueAndUploadChunk(
+    String filePath,
+    int chunkNumber,
+    bool isLast,
+  ) async {
+    if (_currentSessionId == null) return;
+
+    debugPrint(
+      'Bloc: Queueing chunk $chunkNumber from $filePath isLast=$isLast',
+    );
+
+    // 1. Queue to Hive for persistence (survives app restart)
+    final chunk = AudioChunk(
+      sessionId: _currentSessionId!,
+      sequenceNumber: chunkNumber,
+      filePath: filePath,
+      isLast: isLast,
+      totalChunksClient: chunkNumber,
+      createdAt: DateTime.now(),
+    );
+
+    await uploaderService.enqueueChunk(chunk);
+    debugPrint('Bloc: Chunk $chunkNumber queued to Hive');
   }
 
   // --- A. HANDLERS FOR USER ACTIONS ---
@@ -66,46 +158,66 @@ class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
       );
       debugPrint('Bloc: upload-session created id=$newSessionId');
 
-      // Microphone permission: rely on start() to prompt if needed
+      _currentSessionId = newSessionId;
+      _currentPatientName = event.patientName;
 
-      // Ensure Android notification permission for foreground service
-      if (!kIsWeb && Platform.isAndroid) {
-        final noti = await FlutterForegroundTask.checkNotificationPermission();
-        if (noti != NotificationPermission.granted) {
+      // Start foreground service to keep app alive in background
+      if (!kIsWeb) {
+        debugPrint('Bloc: Checking notification permission');
+
+        // Check and request notification permission
+        final notifPerm =
+            await FlutterForegroundTask.checkNotificationPermission();
+        debugPrint('Bloc: Notification permission: $notifPerm');
+
+        if (notifPerm != NotificationPermission.granted) {
+          debugPrint('Bloc: Requesting notification permission');
           await FlutterForegroundTask.requestNotificationPermission();
         }
-        if (!await FlutterForegroundTask.isIgnoringBatteryOptimizations) {
+
+        // Check battery optimization
+        final batteryOpt =
+            await FlutterForegroundTask.isIgnoringBatteryOptimizations;
+        debugPrint('Bloc: Battery optimization ignored: $batteryOpt');
+
+        if (!batteryOpt) {
           await FlutterForegroundTask.requestIgnoreBatteryOptimization();
         }
-      }
 
-      // LAUNCH NATIVE FOREGROUND TASK (mobile only)
-      if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-        await FlutterForegroundTask.saveData(
-          key: 'sessionId',
-          value: newSessionId,
+        debugPrint(
+          'Bloc: Starting foreground service for background recording',
         );
-        await FlutterForegroundTask.saveData(
-          key: 'patientName',
-          value: event.patientName,
-        );
-        await FlutterForegroundTask.saveData(key: 'isStopped', value: false);
-        await FlutterForegroundTask.saveData(key: 'isPaused', value: false);
-        await FlutterForegroundTask.saveData(key: 'chunkCount', value: 0);
-        await FlutterForegroundTask.saveData(key: 'uploadingSeq', value: 0);
-        await FlutterForegroundTask.saveData(key: 'lastUploadedSeq', value: 0);
-        debugPrint('Bloc: starting foreground service');
-        await FlutterForegroundTask.startService(
-          notificationTitle: 'Medical Transcription',
-          notificationText:
-              'Recording ${event.patientName} · Session $newSessionId',
+        final serviceResult = await FlutterForegroundTask.startService(
+          notificationTitle: 'Recording in progress',
+          notificationText: '${event.patientName} · Starting...',
           callback: startCallback,
         );
+        debugPrint('Bloc: Foreground service result: $serviceResult');
       }
+
+      // Start recording directly
+      debugPrint('Bloc: Starting direct recording');
+      final success = await _recordingService.startRecording(
+        sessionId: newSessionId,
+        patientName: event.patientName,
+      );
+
+      if (!success) {
+        debugPrint('Bloc: Failed to start recording');
+        await FlutterForegroundTask.stopService();
+        emit(
+          RecordingError(
+            'Failed to start recording - check microphone permission',
+          ),
+        );
+        return;
+      }
+
       debugPrint('Bloc: emit RecordingInProgress');
       emit(RecordingInProgress(sessionId: newSessionId));
     } catch (e) {
       debugPrint('Bloc: Failed to start session error=$e');
+      await FlutterForegroundTask.stopService();
       emit(RecordingError('Failed to start session: ${e.toString()}'));
     }
   }
@@ -117,13 +229,16 @@ class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
     debugPrint('Bloc: StopRecording');
     if (!(state is RecordingInProgress || state is RecordingPaused)) return;
 
-    // Send STOP command to the background service
-    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-      FlutterForegroundTask.sendDataToTask('STOP');
+    await _recordingService.stopRecording();
+
+    // Stop foreground service
+    if (!kIsWeb) {
+      await FlutterForegroundTask.stopService();
     }
 
-    // Allow service to clean up before transitioning state
-    await Future.delayed(const Duration(seconds: 1));
+    _currentSessionId = null;
+    _currentPatientName = null;
+
     debugPrint('Bloc: emit RecordingStopped');
     emit(RecordingStopped());
   }
@@ -131,8 +246,9 @@ class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
   void _onTogglePauseResume(
     TogglePauseResume event,
     Emitter<RecordingState> emit,
-  ) {
+  ) async {
     debugPrint('Bloc: TogglePauseResume');
+
     if (state is RecordingInProgress) {
       add(PauseRecordingSystem());
     } else if (state is RecordingPaused) {
@@ -147,11 +263,13 @@ class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
     Emitter<RecordingState> emit,
   ) {
     if (state is RecordingInProgress) {
+      final currentState = state as RecordingInProgress;
       emit(
         RecordingInProgress(
-          sessionId: (state as RecordingInProgress).sessionId,
+          sessionId: currentState.sessionId,
           chunkCount: event.chunkCount,
           micLevel: event.micLevel,
+          duration: event.duration,
           unsentChunkCount: event.unsentChunkCount,
           uploadingSeq: event.uploadingSeq,
           lastUploadedSeq: event.lastUploadedSeq,
@@ -161,7 +279,7 @@ class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
       emit(
         RecordingPaused(
           sessionId: (state as RecordingPaused).sessionId,
-
+          duration: event.duration,
           unsentChunkCount: event.unsentChunkCount,
           uploadingSeq: event.uploadingSeq,
           lastUploadedSeq: event.lastUploadedSeq,
@@ -171,12 +289,6 @@ class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
   }
 
   // --- C. INTERRUPTIONS & RECOVERY ---
-
-  void _checkAndRecoverSession() async {
-    // Uses the corrected method on UploaderService
-    final lastSessionId = uploaderService.getLastActiveSessionId();
-    add(RecoverSession(lastSessionId));
-  }
 
   void _onRecoverSession(RecoverSession event, Emitter<RecordingState> emit) {
     final id = event.sessionId;
@@ -193,17 +305,23 @@ class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
   void _onPauseSystem(
     PauseRecordingSystem event,
     Emitter<RecordingState> emit,
-  ) {
+  ) async {
     debugPrint('Bloc: PauseRecordingSystem');
     if (state is RecordingInProgress) {
-      if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-        FlutterForegroundTask.sendDataToTask('PAUSE');
+      await _recordingService.pauseRecording();
+
+      // Update notification
+      if (!kIsWeb) {
+        FlutterForegroundTask.updateService(
+          notificationTitle: 'Recording paused',
+          notificationText: _currentPatientName ?? 'Patient',
+        );
       }
-      final currentSessionId = (state as RecordingInProgress).sessionId;
+
       emit(
         RecordingPaused(
-          sessionId: currentSessionId,
-          message: 'System Paused (Call/Siri).',
+          sessionId: (state as RecordingInProgress).sessionId,
+          duration: _recordingService.elapsedSeconds,
         ),
       );
     }
@@ -212,126 +330,60 @@ class RecordingBloc extends Bloc<RecordingEvent, RecordingState> {
   void _onResumeSystem(
     ResumeRecordingSystem event,
     Emitter<RecordingState> emit,
-  ) {
+  ) async {
     debugPrint('Bloc: ResumeRecordingSystem');
     if (state is RecordingPaused) {
-      if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-        FlutterForegroundTask.sendDataToTask('RESUME');
+      await _recordingService.resumeRecording();
+
+      // Update notification
+      if (!kIsWeb) {
+        FlutterForegroundTask.updateService(
+          notificationTitle: 'Recording in progress',
+          notificationText: '${_currentPatientName ?? 'Patient'} · Resuming...',
+        );
       }
-      final currentSessionId = (state as RecordingPaused).sessionId;
-      emit(RecordingInProgress(sessionId: currentSessionId));
-    }
-  }
 
-  // --- D. LISTENERS SETUP ---
-
-  void _setupAudioInterruptionListener() async {
-    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-      final session = await AudioSession.instance;
-      await session.configure(
-        const AudioSessionConfiguration(
-          avAudioSessionCategory: AVAudioSessionCategory.playAndRecord,
-          avAudioSessionCategoryOptions:
-              AVAudioSessionCategoryOptions.mixWithOthers,
-          avAudioSessionMode: AVAudioSessionMode.measurement,
+      emit(
+        RecordingInProgress(
+          sessionId: (state as RecordingPaused).sessionId,
+          duration: _recordingService.elapsedSeconds,
         ),
       );
-      session.interruptionEventStream.listen((event) {
-        if (event.begin) {
-          add(PauseRecordingSystem());
-        } else {
-          add(ResumeRecordingSystem());
-        }
-      });
     }
   }
 
-  void _setupNetworkListener() {
-    Connectivity().onConnectivityChanged.listen((
-      List<ConnectivityResult> results,
-    ) {
-      if (results.contains(ConnectivityResult.none)) {
-        // no-op: network lost is handled implicitly by pausing uploads
+  // --- D. AUDIO INTERRUPTION HANDLING ---
+
+  void _setupAudioInterruptionListener() async {
+    if (kIsWeb) return;
+    final session = await AudioSession.instance;
+    session.interruptionEventStream.listen((event) {
+      debugPrint(
+        'Bloc: Audio interruption: ${event.type} begin=${event.begin}',
+      );
+      if (event.begin) {
+        add(PauseRecordingSystem());
       } else {
+        add(ResumeRecordingSystem());
+      }
+    });
+  }
+
+  // --- E. NETWORK CONNECTIVITY HANDLING ---
+
+  void _setupNetworkListener() {
+    Connectivity().onConnectivityChanged.listen((result) {
+      final isConnected = result.any((r) => r != ConnectivityResult.none);
+      if (isConnected && state is! RecordingInitial) {
         add(NetworkRestored());
       }
     });
   }
 
-  void _initForegroundTaskListener() {
-    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-      FlutterForegroundTask.addTaskDataCallback((data) async {
-        final cc =
-            await FlutterForegroundTask.getData<int>(key: 'chunkCount') ?? 0;
-        final ml =
-            await FlutterForegroundTask.getData<double>(key: 'micLevel') ?? 0.0;
-        final uc =
-            await FlutterForegroundTask.getData<int>(key: 'unsentCount') ?? 0;
-        final up =
-            await FlutterForegroundTask.getData<int>(key: 'uploadingSeq') ?? 0;
-        final lu =
-            await FlutterForegroundTask.getData<int>(key: 'lastUploadedSeq') ??
-            0;
-        final stopped =
-            await FlutterForegroundTask.getData<bool>(key: 'isStopped') ??
-            false;
-        debugPrint(
-          'Bloc: Service update chunkCount=$cc micLevel=$ml unsent=$uc uploadingSeq=$up lastUploadedSeq=$lu stopped=$stopped',
-        );
-        add(
-          ServiceStateUpdate(
-            chunkCount: cc,
-            micLevel: ml,
-            unsentChunkCount: uc,
-            uploadingSeq: up,
-            lastUploadedSeq: lu,
-          ),
-        );
-        if (stopped) {
-          debugPrint('Bloc: Service stopped signal');
-          add(StopRecording());
-        }
-      });
-    }
-  }
-
-  void _startForegroundPolling() {
-    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-      _pollTimer?.cancel();
-      _pollTimer = Timer.periodic(const Duration(milliseconds: 500), (_) async {
-        final cc =
-            await FlutterForegroundTask.getData<int>(key: 'chunkCount') ?? 0;
-        final ml =
-            await FlutterForegroundTask.getData<double>(key: 'micLevel') ?? 0.0;
-        final uc =
-            await FlutterForegroundTask.getData<int>(key: 'unsentCount') ?? 0;
-        final up =
-            await FlutterForegroundTask.getData<int>(key: 'uploadingSeq') ?? 0;
-        final lu =
-            await FlutterForegroundTask.getData<int>(key: 'lastUploadedSeq') ??
-            0;
-        final stopped =
-            await FlutterForegroundTask.getData<bool>(key: 'isStopped') ??
-            false;
-        add(
-          ServiceStateUpdate(
-            chunkCount: cc,
-            micLevel: ml,
-            unsentChunkCount: uc,
-            uploadingSeq: up,
-            lastUploadedSeq: lu,
-          ),
-        );
-        if (stopped) {
-          add(StopRecording());
-        }
-      });
-    }
-  }
-
   @override
   Future<void> close() {
-    _pollTimer?.cancel();
+    _recordingService.dispose();
+    FlutterForegroundTask.stopService();
     return super.close();
   }
 }

@@ -107,20 +107,40 @@ class BackendApiService {
   // The documentation requires a Content-Type header.
   Future<void> uploadChunk(String url, String filePath) async {
     final file = File(filePath);
-    debugPrint('API: PUT upload seq filePath=$filePath url=$url');
-    await _dio.put(
-      url,
-      data: file.openRead(), // Stream the file data directly
-      options: Options(
-        headers: {
-          Headers.contentLengthHeader: await file.length(),
-          'Content-Type': 'audio/wav', // Required by documentation
-          // Authorization: Bearer <token> should be embedded in the presigned URL
-        },
+    debugPrint('API: PUT upload chunk filePath=$filePath url=$url');
+
+    // Use MultipartFile for better compatibility
+    final formData = FormData.fromMap({
+      'file': await MultipartFile.fromFile(
+        filePath,
+        filename: file.uri.pathSegments.last,
+        contentType: DioMediaType('audio', 'wav'),
       ),
-    );
-    debugPrint('API: PUT upload completed filePath=$filePath');
-    // Successful response is an empty body with HTTP 200.
+    });
+
+    try {
+      await _dio.put(
+        url,
+        data: formData,
+        options: Options(headers: {'Content-Type': 'multipart/form-data'}),
+      );
+      debugPrint('API: PUT upload completed filePath=$filePath');
+    } catch (e) {
+      debugPrint('API: PUT upload failed, trying raw bytes method');
+      // Fallback: try raw bytes method
+      final bytes = await file.readAsBytes();
+      await _dio.put(
+        url,
+        data: bytes,
+        options: Options(
+          headers: {
+            Headers.contentLengthHeader: bytes.length,
+            'Content-Type': 'audio/wav',
+          },
+        ),
+      );
+      debugPrint('API: PUT upload completed (bytes method) filePath=$filePath');
+    }
   }
 
   // 4. Confirm Chunk Received (POST /v1/notify-chunk-uploaded)

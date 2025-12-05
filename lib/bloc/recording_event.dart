@@ -52,6 +52,7 @@ class ServiceStateUpdate extends RecordingEvent {
   final int unsentChunkCount;
   final int uploadingSeq;
   final int lastUploadedSeq;
+  final int duration;
 
   const ServiceStateUpdate({
     this.chunkCount = 0,
@@ -59,6 +60,7 @@ class ServiceStateUpdate extends RecordingEvent {
     this.unsentChunkCount = 0,
     this.uploadingSeq = 0,
     this.lastUploadedSeq = 0,
+    this.duration = 0,
   });
 
   @override
@@ -68,6 +70,7 @@ class ServiceStateUpdate extends RecordingEvent {
     unsentChunkCount,
     uploadingSeq,
     lastUploadedSeq,
+    duration,
   ];
 }
 
@@ -78,4 +81,13 @@ class RecoverSession extends RecordingEvent {
 
   @override
   List<Object> get props => [sessionId ?? ''];
+}
+
+// 9. Recording failed due to an error
+class RecordingFailed extends RecordingEvent {
+  final String errorMessage;
+  const RecordingFailed(this.errorMessage);
+
+  @override
+  List<Object> get props => [errorMessage];
 }
